@@ -1,0 +1,395 @@
+% Camera-ready two-column paper formatted from paper.md.
+\documentclass[10pt,twocolumn,letterpaper]{article}
+
+\usepackage{wacv}
+
+\usepackage{graphicx}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{booktabs}
+\usepackage{microtype}
+\usepackage[breaklinks]{hyperref}
+\hypersetup{hidelinks}
+\usepackage[capitalize]{cleveref}
+
+\crefname{section}{Sec.}{Secs.}
+\Crefname{section}{Section}{Sections}
+\crefname{figure}{Fig.}{Figs.}
+\crefname{table}{Table}{Tables}
+\Crefname{table}{Table}{Tables}
+\Crefname{figure}{Figure}{Figures}
+
+\begin{document}
+
+\title{Mutual Learning Across Heterogeneous Architectures for Image Classification}
+
+\author{Anshul Singhal\\
+Data Science\\
+MIT Manipal}
+\maketitle
+
+\begin{abstract}
+For image classification, mutual learning has remained largely limited to models from the same architecture family. Because the classification objective reduces an entire image to a non-spatial vector, each architecture independently optimizes its intermediate representations for the final loss according to its distinct inductive biases. This drives heterogeneous feature spaces to become fundamentally misaligned and incompatible for mutual learning. Consequently, methods that successfully use feature spaces for mutual learning across heterogeneous architectures have largely remained limited to dense spatial mapping tasks, such as semantic segmentation, where the objective compels intermediate representations to preserve the original image geometry. We introduce a model-agnostic approach for image classification that aligns both intermediate representations and final probability distributions across heterogeneous architectures, significantly surpassing classical logit-based mutual learning while remaining competitive with strong offline distillation.
+
+Our method flows bidirectionally: a 50\%-masked image passes through a context encoder, while the full image passes through the target. A predictor then maps the context features to the target's representations at masked positions. A contrastive loss enables distinct architectures to transfer structural knowledge through relative similarities in their latent representations rather than exact spatial alignment of intermediate feature maps. We instantiate the method on a heterogeneous pairing of ResNet-18 and ViT-Small, an extreme of structural and inductive-bias heterogeneity, trained from scratch on Tiny-ImageNet.
+\end{abstract}
+
+% The source preprint starts at Section 3. Preserve that numbering.
+\setcounter{section}{2}
+\section{Method}
+\label{sec:method}
+
+\subsection{Preliminaries}
+\label{sec:preliminaries}
+
+Before introducing the masked predictive bridge, we first formalize the foundational objectives upon which it builds. This section defines the joint supervised learning target and logit-level mutual-learning baseline, establishing the limitations that our proposed feature-level bridge (\cref{sec:detailed-method}) is designed to overcome.
+
+\paragraph{Supervised forward pass.}
+Each model maps an image $x$ through its layers to a vector of class logits $\boldsymbol{\ell}=f(x)$, applies a softmax to obtain a probability distribution $p=\operatorname{softmax}(\boldsymbol{\ell})$, and minimizes the cross-entropy $\mathcal{L}_{\mathrm{CE}}(p,y)=-\sum_c y_c\log p_c$ against the ground-truth label $y$. The two models---Model A ($f_A$) and Model B ($f_B$)---train simultaneously, so their joint supervised objective is the sum of their individual cross-entropy losses:
+\begin{equation}
+  \mathcal{L}_{\mathrm{sup}}
+  =\mathcal{L}_{\mathrm{CE}}(f_A(x),y)
+  +\mathcal{L}_{\mathrm{CE}}(f_B(x),y).
+  \label{eq:supervised}
+\end{equation}
+Before this forward pass reaches global pooling and the classification head, the intermediate feature maps of both models are projected to a shared geometry. These projected representations, denoted $\mathbf{z}^{A}_{\mathrm{proj}}$ and $\mathbf{z}^{B}_{\mathrm{proj}}$, serve directly as the target representations in our bridge (\cref{sec:detailed-method}). This projection adds no additional forward pass; it is a lightweight operation performed as a byproduct of the supervised computation.
+
+\paragraph{Mutual learning through logits.}
+Deep Mutual Learning (DML)~\cite{zhang2018dml} trains two models side by side and lets each treat the other's output distribution as a soft, secondary target. Let $p_A$ and $p_B$ denote the temperature-softened class posteriors. DML introduces a symmetric Kullback--Leibler term:
+\begin{equation}
+  \mathcal{L}_{\mathrm{DML}}
+  =\operatorname{KL}(p_B\,\|\,p_A)
+  +\operatorname{KL}(p_A\,\|\,p_B).
+  \label{eq:dml}
+\end{equation}
+Two mathematical properties keep this optimization from collapsing to a trivial solution. First, each model treats the class posterior of its peer as a fixed alignment target: the gradient is calculated exclusively with respect to the active network's parameters, preventing gradient propagation through the peer. This asymmetric optimization forces the active network to mimic the peer's fixed probability distribution rather than allowing the two students to jointly collapse their outputs to an uninformative uniform state. Second, forward KL divergence regularizes the student by penalizing under-prediction of the peer's soft targets. Because $\operatorname{KL}(p\,\|\,q)=\sum_c p_c\log(p_c/q_c)$, this logarithmic scaling preserves structural information in the peer's non-target probabilities---Hinton's ``dark knowledge''~\cite{hinton2015distilling}. Yet this alignment operates exclusively on output probabilities and remains decoupled from hierarchical spatial feature maps, leaving convolutional and attention-based intermediate representations disjoint. Heterogeneous mutual learning therefore requires a direct structural bridge between these dense spatial representations.
+
+\subsection{Detailed Method}
+\label{sec:detailed-method}
+
+To address these limitations, we introduce a feature-level bridge that yields a third loss term to complement the joint supervised and logit-level mutual-learning objectives. Each network performs two structural operations: it projects its intermediate feature maps to matching spatial dimensions (height and width) and channel depth, and it processes a \emph{masked context pass} in which hidden patches carry no information. This section defines the core objective in architecture-independent terms. \Cref{fig:method} illustrates one training step.
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{diag_method.png}
+  \caption{Overview of the proposed bidirectional masked predictive bridge. Each architecture processes a full-image target pass and a masked context pass. Direction-specific predictors use visible context tokens from one model to predict the peer model's stopped-gradient target representations at masked positions. The bridge is trained together with supervised classification and logit-level mutual learning.}
+  \label{fig:method}
+\end{figure*}
+
+Within each training step, both models execute two sequential forward passes. In the supervised pass on the full image $x$ (\cref{eq:supervised}), the intermediate feature map is tapped immediately before global pooling and projected to a shared $N\times D$ geometry, where $N=64$ is the number of patches and $D=384$ is the channel depth at each position. This produces the target representations
+\begin{equation}
+  \begin{aligned}
+  \mathbf{z}^{A}_{\mathrm{proj}}&=\operatorname{proj}(f_A(x)),\\
+  \mathbf{z}^{B}_{\mathrm{proj}}&=\operatorname{proj}(f_B(x))
+  \in\mathbb{R}^{N\times D}.
+  \end{aligned}
+  \label{eq:projection}
+\end{equation}
+Each of the $N$ positions holds a $D$-dimensional feature vector, or \emph{token}, with
+\begin{equation*}
+  (\mathbf{z}^{A}_{\mathrm{proj}})_i\in\mathbb{R}^{D},
+  \qquad 1\leq i\leq N.
+\end{equation*}
+The supervised pass then continues through global pooling and classification, producing the logits required for $\mathcal{L}_{\mathrm{sup}}$ and $\mathcal{L}_{\mathrm{DML}}$.
+
+\paragraph{Masked context pass.}
+We define a binary mask $\mathbf{M}\in\{0,1\}^{N}$ that marks each token as visible ($M_i=0$) or hidden ($M_i=1$). At every training step, exactly $\operatorname{round}(\rho N)$ positions are sampled uniformly at random and hidden. We fix $\rho=0.5$ throughout. The same $\mathbf{M}$ is applied to both models, ensuring that they observe identical visible and hidden positions, and a fresh mask is drawn at every step to prevent memorization of fixed locations. The mask partitions the positions into a visible set $\mathcal{V}=\{i:M_i=0\}$ and a hidden set $\mathcal{H}=\{i:M_i=1\}$, where $|\mathcal{H}|=\operatorname{round}(\rho N)$.
+
+Given $\mathbf{M}$, each model is run a second time, now on the masked image, and its context encoder $f^{\mathrm{ctx}}$ produces a context representation on the same $N\times D$ grid:
+\begin{equation}
+ \mathbf{c}^{A}_{\mathrm{proj}}=f^{\mathrm{ctx}}_{A}(x,\mathbf{M}),
+ \qquad
+ \mathbf{c}^{B}_{\mathrm{proj}}=f^{\mathrm{ctx}}_{B}(x,\mathbf{M}),
+ \label{eq:context}
+\end{equation}
+subject to the requirement that hidden positions carry no information:
+\begin{equation}
+ (\mathbf{c}_{\mathrm{proj}})_i=\mathbf{0}
+ \qquad\text{for all } i\in\mathcal{H}.
+ \label{eq:novisibility}
+\end{equation}
+Note that the visible entries of $\mathbf{c}_{\mathrm{proj}}$ are \emph{not} the corresponding entries of $\mathbf{z}_{\mathrm{proj}}$: the target tokens were computed from the full image and have therefore already observed the hidden content, whereas the context tokens are computed from the masked image alone.
+\Cref{eq:novisibility} is a statement about the encoder's \emph{output}; zeroing masked pixels at the input alone does not guarantee it after every layer has had an opportunity to move information across the grid. Architectures with overlapping receptive fields can leak hidden target information into the visible context, collapsing prediction into a trivial task. Masked pixels are therefore zeroed at the input for every architecture, but the additional processing differs by architecture. Attention-based models need nothing further because hidden tokens are dropped from the sequence and never computed. Convolutional models must re-zero masked positions after every layer to remove leakage reintroduced by their receptive fields.
+
+\paragraph{Cross-architecture prediction.}
+Both models now hold full-image target tokens ($\mathbf{z}^{A}_{\mathrm{proj}}$ and $\mathbf{z}^{B}_{\mathrm{proj}}$) from the supervised pass and partial context tokens ($\mathbf{c}^{A}_{\mathrm{proj}}$ and $\mathbf{c}^{B}_{\mathrm{proj}}$) from the masked pass. The bridge asks each model to predict the \emph{other} model's target tokens at hidden positions using only its own visible context. Model A's context predicts $\{(\mathbf{z}^{B}_{\mathrm{proj}})_i:i\in\mathcal{H}\}$, and Model B acts symmetrically. This cross-directional asymmetry prevents trivial self-prediction and forces each model to produce representations that are legible to a heterogeneous peer.
+
+We use a small transformer predictor $g$: two blocks at the shared token width ($D=384$, six heads, MLP ratio~4) with a learned mask token and positional embedding, roughly $3.5$M parameters against the $11$M of ResNet-18 and $22$M of ViT-Small. Because it operates only in the common $N\times D$ projection space, the predictor is independent of whether its inputs originate from a convolutional, attention-based, or other architecture. In the $A\to B$ direction, $g_{A\to B}$ receives Model A's context tokens $\mathbf{c}^{A}_{\mathrm{proj}}$. A learnable mask token $\boldsymbol{\mu}_{A\to B}\in\mathbb{R}^{D}$ is inserted at every hidden position to provide the self-attention mechanism with an initial query. The token is shared across hidden positions, but each prediction direction learns its own token. A learned positional embedding is added to both visible and masked tokens, allowing self-attention to distinguish identical mask tokens and route visible context to the appropriate position. Two self-attention blocks then predict Model B's hidden target representations:
+\begin{equation}
+ \hat{\mathbf{z}}^{B}_{\mathrm{proj}}
+ =g_{A\to B}(\mathbf{c}^{A}_{\mathrm{proj}},
+ \boldsymbol{\mu}_{A\to B},\mathbf{M}).
+ \label{eq:predict-b}
+\end{equation}
+In the reverse direction, an identically designed predictor with separate weights, mask token, and positional embedding predicts Model A's representations from Model B's context:
+\begin{equation}
+ \hat{\mathbf{z}}^{A}_{\mathrm{proj}}
+ =g_{B\to A}(\mathbf{c}^{B}_{\mathrm{proj}},
+ \boldsymbol{\mu}_{B\to A},\mathbf{M}).
+ \label{eq:predict-a}
+\end{equation}
+Thus there is one predictor per direction, and both predictors are discarded at inference. A model always predicts its peer's target representations, never its own, turning masked prediction into a genuine cross-architecture exchange.
+
+\paragraph{Contrastive scoring.}
+The predictor output at hidden positions is scored against the peer's true target representations using a symmetrized InfoNCE objective~\cite{oord2018cpc}. Only masked positions are scored, and they are evaluated by relative similarity rather than absolute error. Let $\operatorname{sim}(u,v)=u^\top v/(\lVert u\rVert\lVert v\rVert)$ denote cosine similarity, $\operatorname{sg}[\cdot]$ the stop-gradient operator, and $\mathcal{M}$ the set of all masked tokens across a batch. Cosine similarity isolates the angular direction of latent vectors and discards magnitude, preventing the loss from relying on coordinate-wise scaling.
+
+For batch size $B$, each image contributes $\operatorname{round}(\rho N)$ hidden tokens, giving $|\mathcal{M}|=B\operatorname{round}(\rho N)$ masked positions. For the $A\to B$ direction, we compute a pairwise similarity matrix $\mathbf{S}\in\mathbb{R}^{|\mathcal{M}|\times|\mathcal{M}|}$ whose rows correspond to predictions and columns to targets:
+\begin{equation*}
+ S_{i,j}=\operatorname{sim}\!\left(
+ \hat{\mathbf{z}}^{B}_{\mathrm{proj},i},
+ \operatorname{sg}[\mathbf{z}^{B}_{\mathrm{proj},j}]
+ \right).
+\end{equation*}
+The diagonal entries are positive pairs; the $|\mathcal{M}|-1$ off-diagonal entries in each row are negatives. Softmax scaling by temperature $\tau$ converts these similarities to a distribution. A low temperature ($\tau=0.1$) amplifies small similarity differences, concentrating the gradient on hard negatives whose similarity rivals that of the positive pair.
+
+A row-wise loss alone can permit many predictions to crowd around one target because it does not directly make predictions repel one another. We therefore also evaluate the column-wise loss using $\mathbf{S}^{\top}$. Reading the matrix in both directions encourages a one-to-one correspondence: each prediction selects its target, and each target selects its prediction. The resulting objective is the mean of row-wise and column-wise categorical cross-entropies:
+\begin{equation}
+ \begin{aligned}
+ \mathcal{L}_{A\to B}
+ =-\frac{1}{2|\mathcal{M}|}\sum_{i\in\mathcal{M}}
+ \Bigg[&\log\frac{\exp(S_{i,i}/\tau)}
+ {\sum_j\exp(S_{i,j}/\tau)}\\
+ +&\log\frac{\exp(S_{i,i}/\tau)}
+ {\sum_j\exp(S_{j,i}/\tau)}\Bigg],
+ \end{aligned}
+ \label{eq:contrastive}
+\end{equation}
+with $\tau=0.1$.
+
+\paragraph{Granularity of the score.}
+\Cref{eq:contrastive} treats every masked position as an independent instance, so that a batch of size $B$ contributes $|\mathcal{M}|=B\operatorname{round}(\rho N)$ instances and each instance is discriminated against $|\mathcal{M}|-1$ negatives drawn from other positions of the same image and from other images alike. We refer to this as the \emph{per-token} formulation, and adopt it as our default.
+
+A coarser \emph{pooled} formulation is also admissible. There, the predicted and target tokens are first averaged over the masked positions of each image,
+\begin{equation*}
+ \bar{\mathbf{z}}^{B}=\frac{1}{|\mathcal{H}|}\sum_{i\in\mathcal{H}}
+ \mathbf{z}^{B}_{\mathrm{proj},i},
+ \qquad
+ \bar{\hat{\mathbf{z}}}^{B}=\frac{1}{|\mathcal{H}|}\sum_{i\in\mathcal{H}}
+ \hat{\mathbf{z}}^{B}_{\mathrm{proj},i},
+\end{equation*}
+yielding a single image-level vector per side, to which the same symmetrized objective of \cref{eq:contrastive} is applied. The instance count per batch is then $B$ rather than $B\operatorname{round}(\rho N)$, and the within-image distinctions between positions are discarded before scoring. The two formulations differ only in this pooling step; both are evaluated in \cref{sec:ablation}.
+
+\paragraph{Bidirectional objective.}
+The bridge sums both directions:
+\begin{equation}
+ \mathcal{L}_{\mathrm{bridge}}
+ =\mathcal{L}_{A\to B}+\mathcal{L}_{B\to A}.
+ \label{eq:bridge}
+\end{equation}
+Within one step, each model therefore uses its visible context to predict the other's hidden tokens, while its own full-image tokens serve as the target for its peer. The target side always carries the stop-gradient, as in \cref{eq:contrastive}: gradients flow through the context encoder and predictor, never into the target representations. This prevents the models from mutually collapsing to uniform features merely to reduce the loss, because the target remains a fixed anchor that the predictor must match. Unlike self-supervised joint-embedding methods, the target is produced by the live peer model itself, without an exponential-moving-average or momentum teacher~\cite{assran2023ijepa}.
+
+\paragraph{Complete objective.}
+Combining the supervised and logit-level terms from \cref{sec:preliminaries}, the full per-step objective is
+\begin{equation}
+ \mathcal{L}=\mathcal{L}_{\mathrm{sup}}
+ +r(t)\left(
+ \alpha\mathcal{L}_{\mathrm{DML}}
+ +\lambda\mathcal{L}_{\mathrm{bridge}}
+ \right),
+ \label{eq:complete}
+\end{equation}
+where $\alpha$ and $\lambda$ weight the logit-level and feature-level exchanges, respectively, and together define the operating point of the method. The ramp $r(t)$ rises from $0$ to $1$ over the first 15 epochs. Because both models begin untrained, following one another immediately could amplify their errors; each therefore first builds a foundation on supervised loss before the mutual terms take effect. All components are trained from scratch in a single pass, without a pre-trained teacher.
+
+\section{Experiments}
+\label{sec:experiments}
+
+\subsection{Setup}
+\label{sec:setup}
+
+\paragraph{Dataset and protocol.}
+We evaluate on Tiny-ImageNet ($200$ classes, $64\times64$ images; $100$k training and $10$k test images). From the training set we hold out $10\%$ as a validation split, drawn with a fixed, seed-independent generator, so that every method and every seed shares an identical train/validation/test partition and observed differences are attributable to the algorithm rather than to the data. Every reported figure is top-1 accuracy on the held-out test split, read at the epoch of highest validation accuracy (test@best-val); for a jointly trained pair, both networks are read at the single epoch that maximizes their combined validation accuracy. This metric is used uniformly in \crefrange{tab:main}{tab:offline}.
+
+\paragraph{Instantiation.}
+Model A is a ResNet-18~\cite{he2016resnet} and Model B a ViT-Small~\cite{dosovitskiy2021vit}, a pairing that places a purely convolutional inductive bias against a purely attentional one. The Vision Transformer emits the shared $8\times8\times384$ grid natively at $64$-pixel input; the convolutional network is brought onto that grid by replacing the ImageNet stem with a $3\times3$ stride-$1$ stem without max-pooling, which removes the early fourfold downsampling, and by projecting its $512$-channel output to width $384$ with a $1\times1$ convolution. To avoid understating the transformer, we equip it with Shifted Patch Tokenization and Locality Self-Attention~\cite{lee2021smallvit}, the two modules proposed for training Vision Transformers from scratch on small datasets. The reported gains are therefore measured against a transformer that already carries hand-designed locality priors.
+
+\paragraph{Training recipe.}
+Every method is trained from scratch under the single recipe of \cref{tab:recipe}, so that any difference in performance is attributable to the objective rather than to per-method hyperparameter tuning. The sole exception is that the two contrastive-memory baselines disable MixUp and CutMix, because their positive and negative assignments are derived from hard labels and are undefined for mixed images; this follows their respective official implementations and is a requirement of those methods rather than a choice on our part.
+
+\paragraph{Predictor capacity.}
+Each direction instantiates its own predictor of two transformer blocks at the shared token width ($D=384$, six heads, MLP ratio $4$), together with a learned mask token and positional embedding, amounting to approximately $3.5$M parameters against the $11$M of ResNet-18 and $22$M of ViT-Small. The predictors are deliberately narrow: their role is to route information already present in the context rather than to compensate for an impoverished one. They exist only during training and are discarded at inference, so every reported accuracy is that of the unmodified backbone.
+
+\paragraph{Operating points.}
+The bridge is governed by two weights, $\alpha$ on the logit-level term and $\lambda$ on the feature-level term. We report two operating points throughout: a balanced configuration ($\alpha=\lambda=0.5$) and a maximum-weight configuration ($\alpha=\lambda=1.0$). Unless stated otherwise, results use the per-token formulation of the bridge.
+
+\begin{table*}[t]
+\centering\small
+\caption{Uniform training recipe, identical across all methods. All models are trained from scratch; no pre-trained teacher is used by any teacher-free method.}
+\label{tab:recipe}
+\footnotesize
+\begin{tabular}{ll}
+\toprule
+Component & Setting\\
+\midrule
+Optimizer & AdamW ($\beta_1{=}0.9$, $\beta_2{=}0.999$), weight decay $0.05$\\
+Learning rate & $5\times10^{-4}$; linear warm-up over $10$ epochs, then cosine decay to $0$\\
+Gradient clipping & max-norm $1.0$\\
+Epochs / batch size & $70$ / $128$\\
+Precision / memory & mixed precision (AMP); gradient checkpointing enabled\\
+Label smoothing & $0.1$\\
+Augmentation & RandomCrop($64$, pad $8$), horizontal flip, RandAugment ($2$ ops, magnitude $9$), RandomErasing ($p{=}0.25$)\\
+MixUp / CutMix & $\alpha{=}0.2$ / $\alpha{=}1.0$, applied with probability $0.5$ (disabled for MCL and CRD)\\
+Normalization & Tiny-ImageNet channel mean and standard deviation\\
+Shared token grid & $64\times64$ input, patch $8\Rightarrow 8\times8=64$ tokens, width $384$\\
+Small-data modules (Model B) & Shifted Patch Tokenization and Locality Self-Attention~\cite{lee2021smallvit}\\
+Bridge masking ratio & $\rho=0.5$ of tokens hidden per step\\
+Bridge objective & per-token symmetrized InfoNCE, $\tau=0.1$, cosine similarity on $\ell_2$-normalized tokens, in-batch negatives\\
+Logit-level term & symmetric Kullback--Leibler divergence, temperature $1.0$\\
+Mutual-loss ramp & $r(t)$ cosine-ramped $0\rightarrow1$ over the first $15$ epochs (cross-entropy only before)\\
+Validation and selection & $10\%$ of train, fixed seed-independent split; report test@best-val\\
+Seeds & $\{0,1,2\}$; mean $\pm$ standard deviation\\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\subsection{Main Results}
+\label{sec:main-results}
+
+\Cref{tab:main} reports the heterogeneous pairing. The upper block is teacher-free: every method trains both networks jointly from scratch in a single pass. The lower block is offline distillation, included for calibration: each entry trains only the transformer, supervised by a separately converged and frozen ResNet-18 teacher, and therefore consumes approximately twice the training budget.
+
+The feature-level bridge raises Model B substantially beyond logit-level mutual learning. At the balanced operating point it reaches $58.49$, and at $\alpha=\lambda=1.0$ it reaches $61.98\pm0.59$: an improvement of $13.66$ points over independent training and of $7.77$ points over the three-seed mean of Deep Mutual Learning, a margin more than an order of magnitude larger than the seed-to-seed variation. Model A is unchanged, at $63.13$ against a solo mean of $63.13$. Mutual Contrastive Learning~\cite{yang2022mutual}, which does exchange feature-level information but was designed for cohorts drawn from a single architecture family, transfers negatively on this pairing ($-1.77$ for Model B, $-1.33$ for Model A). This is direct evidence that feature-level mutual learning does not survive architectural heterogeneity by default, and it is the failure the relative-similarity formulation is intended to remedy.
+
+We note without further interpretation that the two networks attain their best accuracies at different operating points; \cref{sec:ablation} examines this directly.
+
+\begin{table*}[t]
+\centering\small
+\caption{Main comparison on the ResNet-18 and ViT-Small pairing (Tiny-ImageNet, test@best-val top-1 \%). Mean $\pm$ standard deviation over three seeds where available; $\dag$ denotes a single seed and $\ddag$ denotes two seeds. $\Delta$ Model B is measured against the solo mean of Model B. The upper block is teacher-free and trains both networks jointly in one pass; the lower block trains only Model B from a frozen Model A teacher (the seed-0 solo network, $63.10$) in two stages.}
+\label{tab:main}
+\begin{tabular}{lccc}
+\toprule
+Method & Model A --- ResNet-18 & Model B --- ViT-Small & $\Delta$ Model B\\
+\midrule
+\multicolumn{4}{l}{\emph{Teacher-free (both networks from scratch, one pass)}}\\
+Solo (independent) & $63.13\pm0.22$ & $48.32\pm0.25$ & ---\\
+MCL (feature-level mutual)~\cite{yang2022mutual} & $61.80^{\dag}$ & $46.55^{\dag}$ & $-1.77$\\
+DML (logit-level mutual)~\cite{zhang2018dml} & $63.31\pm0.18$ & $54.21\pm0.40$ & $+5.89$\\
+Ours, per-token bridge, balanced ($\alpha{=}\lambda{=}0.5$) & $\mathbf{63.52}^{\dag}$ & $58.49^{\dag}$ & $+10.17$\\
+Ours, per-token bridge, maximum ($\alpha{=}\lambda{=}1.0$) & $63.13\pm0.60^{\ddag}$ & $\mathbf{61.98\pm0.59}^{\ddag}$ & $\mathbf{+13.66}$\\
+\midrule
+\multicolumn{4}{l}{\emph{Offline distillation (Model A frozen as teacher, two stages)}}\\
+Hard-label logit KD~\cite{hinton2015distilling} & frozen teacher ($63.10$) & $51.31^{\dag}$ & $+2.99$\\
+DeiT, distillation token~\cite{touvron2021deit} & frozen teacher ($63.10$) & $51.06^{\dag}$ & $+2.74$\\
+CRD, contrastive feature~\cite{tian2020contrastive} & frozen teacher ($63.10$) & $52.73^{\dag}$ & $+4.41$\\
+FitNets, hint and soft-target KD~\cite{romero2015fitnets} & frozen teacher ($63.10$) & $61.00^{\dag}$ & $+12.68$\\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\subsection{Ablation Study}
+\label{sec:ablation}
+
+All ablations use the ResNet-18 and ViT-Small pairing and report Model B top-1 accuracy at seed $0$. The weight and masking sweeps were conducted on the pooled formulation of the bridge, so their reference point is the pooled anchor ($\alpha=\lambda=0.5$, $\rho=0.5$) at $58.19$; a separate factorial comparison then separates the scoring objective from the granularity. We address four questions in turn: whether both mutual channels are required (\cref{tab:channels}), how the method responds to the loss weights (\cref{tab:weights}), what role the masking ratio plays (\cref{tab:mask}), and whether the gain originates in the contrastive objective or in the token granularity (\cref{tab:objective}).
+
+\paragraph{Both mutual channels are required and are not redundant.}
+Beginning from the anchor, we disable each mutual channel in turn (\cref{tab:channels}). Removing the feature-level bridge ($\lambda=0$) returns Model B to $53.78$, the logit-only level, while removing the logit-level term ($\alpha=0$) yields $52.93$. Each channel contributes between four and five points on top of the other, so the bridge is not retransmitting information the logits already carry: the logit-level term aligns class posteriors, the bridge aligns intermediate structure, and their contributions are largely independent.
+
+\begin{table}[t]
+\centering\footnotesize
+\caption{Necessity of both mutual channels (pooled formulation, Model B top-1, seed $0$; $\Delta$ relative to the anchor).}
+\label{tab:channels}
+\begin{tabular}{lcccc}
+\toprule
+Configuration & $\alpha$ & $\lambda$ & Model B & $\Delta$\\
+\midrule
+Anchor (both active) & $0.5$ & $0.5$ & $58.19$ & ---\\
+Logits only (bridge off) & $0.5$ & $0.0$ & $53.78$ & $-4.41$\\
+Bridge only (logits off) & $0.0$ & $0.5$ & $52.93$ & $-5.26$\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{The two channels reinforce one another, and the maximum-weight setting is not established as optimal for the pair.}
+\Cref{tab:weights} extends the sweep to both single-channel endpoints. Raising either weight in isolation produces a solid improvement for Model B ($+1.47$ for $\alpha$, $+1.13$ for $\lambda$), whereas raising both together produces $+3.00$, exceeding the sum of the individual effects. The channels therefore reinforce rather than compete.
+
+Two qualifications follow, and they are the reason we do not describe $\alpha=\lambda=1.0$ as an optimum. First, Model B is still improving at the largest setting examined, so the sweep locates no saturation point; $(1.0,1.0)$ is the best configuration we evaluated, not a demonstrated maximum, and larger weights may well be preferable. Second, and more consequentially, the two networks do not share an operating point. Model A attains its highest accuracy at $(\alpha,\lambda)=(1.0,0.5)$, at $63.82$, rather than at $(1.0,1.0)$, where it returns $63.33$; its best configuration is thus logit-heavy, while Model B improves monotonically as both weights rise. Maximizing both weights is accordingly the appropriate default for the weaker network, but it is not established as jointly optimal, and a practitioner concerned with the stronger network should not assume that it is.
+
+We state this asymmetry as an observation rather than a mechanism. Model A varies over a range of $1.39$ points across the entire grid, from $-0.70$ to $+0.69$ relative to its solo mean, which is modest against a solo standard deviation of $0.22$ but not negligible at the extremes; and every cell in this table is a single seed. The consistent and well-separated effect is the one on Model B, whose gains exceed seed variation by an order of magnitude. A finer account of how the two weights interact requires repeated seeds across the grid and is left to future work.
+
+\begin{table*}[t]
+\centering\small
+\caption{Response to the mutual loss weights (pooled formulation, $\rho=0.5$, top-1, seed $0$). $\Delta$ for Model B is relative to the anchor; $\Delta$ for Model A is relative to its three-seed solo mean of $63.13$. The two single-channel endpoints are included so that the full response surface is visible.}
+\label{tab:weights}
+\begin{tabular}{lcccccc}
+\toprule
+Configuration & $\alpha$ & $\lambda$ & Model B & $\Delta$ Model B & Model A & $\Delta$ Model A\\
+\midrule
+Bridge only ($\alpha=0$) & $0.0$ & $0.5$ & $52.93$ & $-5.26$ & $62.43$ & $-0.70$\\
+Logits only ($\lambda=0$) & $0.5$ & $0.0$ & $53.78$ & $-4.41$ & $63.31$ & $+0.18$\\
+Anchor & $0.5$ & $0.5$ & $58.19$ & --- & $63.29$ & $+0.16$\\
+Bridge-heavy & $0.5$ & $1.0$ & $59.32$ & $+1.13$ & $63.25$ & $+0.12$\\
+Both raised & $0.75$ & $1.0$ & $59.98$ & $+1.79$ & $63.12$ & $-0.01$\\
+Logit-heavy & $1.0$ & $0.5$ & $59.66$ & $+1.47$ & $\mathbf{63.82}$ & $\mathbf{+0.69}$\\
+Both raised & $1.0$ & $0.75$ & $60.87$ & $+2.68$ & $63.77$ & $+0.64$\\
+Both maximal & $1.0$ & $1.0$ & $\mathbf{61.19}$ & $\mathbf{+3.00}$ & $63.33$ & $+0.20$\\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\paragraph{Masking is the forcing function.}
+With no mask the predictor observes the complete context and the task becomes trivial, since a hidden region can be recovered from its neighbours with little high-level understanding; accuracy falls by $1.74$ points (\cref{tab:mask}). A heavy $75\%$ mask removes so much context that the prediction is no longer reliably solvable, and returns $0.91$ points. The intermediate setting balances the two: enough is hidden to compel each network to encode structure its peer can anticipate, while enough remains for that anticipation to be learnable. This reproduces, in representation space, the premise of masked pre-training, that masking removes the spatial redundancy which would otherwise permit recovery by low-level interpolation~\cite{he2022mae}. The optimum is nonetheless target-dependent: masked pixel reconstruction favours a substantially higher ratio~\cite{he2022mae}, whereas prediction of a learned representation, which is both less redundant and produced by a still-immature peer, peaks at $\rho=0.5$.
+
+\begin{table}[t]
+\centering\small
+\caption{Masking ratio (pooled formulation, $\alpha=\lambda=0.5$, Model B top-1, seed $0$; $\Delta$ relative to the anchor).}
+\label{tab:mask}
+\begin{tabular}{lcc}
+\toprule
+Masking ratio $\rho$ & Model B & $\Delta$\\
+\midrule
+$0.00$ (no mask) & $56.45$ & $-1.74$\\
+$0.50$ (default) & $\mathbf{58.19}$ & ---\\
+$0.75$ (heavy) & $57.28$ & $-0.91$\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{The contrastive objective, not the granularity, produces the gain.}
+Crossing the scoring objective, contrastive against squared-error regression of the same target, with the granularity, pooled against per-token, isolates which choice is responsible (\cref{tab:objective}). Replacing the contrastive score with direct regression costs approximately $3.4$ points at either granularity, whereas moving from the pooled to the per-token formulation contributes approximately $0.3$. The decisive factor is therefore the objective. Because two heterogeneous networks do not share a feature basis, a squared-error target, which demands agreement in absolute coordinates, is the wrong criterion; this is the same reason that hint-based feature regression has been found ineffective across architectures~\cite{hao2023ofa}. A contrastive score instead rewards agreement in relative similarity, in the manner of predictive coding~\cite{oord2018cpc}. We retain the per-token formulation as the default for its small additional gain and because it preserves the spatial grid, and note that it also enlarges the negative set from $B-1$ to $B\operatorname{round}(\rho N)-1$, the additional negatives being other positions of the same image.
+
+\begin{table}[t]
+\centering\footnotesize
+\caption{Scoring objective against granularity ($\alpha=\lambda=0.5$, $\rho=0.5$, Model B top-1, seed $0$). The per-token regression cell additionally carries a variance regularizer that is active only on that code path, so the variance-free comparison is the pooled row.}
+\label{tab:objective}
+\begin{tabular}{lccc}
+\toprule
+Granularity & Contrastive & Regression & $\Delta$\\
+\midrule
+Pooled & $58.19$ & $54.77$ & $+3.42$\\
+Per-token & $\mathbf{58.49}$ & $55.04^{\dag}$ & $+3.45$\\
+\midrule
+$\Delta$ (per-token $-$ pooled) & $+0.30$ & $+0.27$ & \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Comparison with Offline Distillation}
+\label{sec:offline}
+
+The baselines considered so far are all teacher-free. To situate the absolute quality of the transfer, \cref{tab:offline} compares the best configuration of the bridge against four teacher-based offline distillers on the same pairing, reporting the transformer in each case. All four require a separately converged, frozen convolutional teacher: FitNets~\cite{romero2015fitnets} performs hint pre-training of an intermediate layer followed by soft-target distillation; CRD~\cite{tian2020contrastive} aligns the student representation with the teacher's against negatives held in a memory bank; DeiT~\cite{touvron2021deit} is the purpose-built convolution-to-transformer distiller, training the student to reproduce the teacher's prediction through a dedicated distillation token; and hard-label logit KD~\cite{hinton2015distilling} transfers the teacher's decision through the output layer alone.
+
+The teacher-free bridge reaches, and slightly exceeds, the strongest of these ($61.98$ against $61.00$), while training in a single pass with no teacher to pre-train, store, or serve. CRD merits particular attention, since it shares the contrastive ingredient but applies it one-way, from a frozen teacher, over pooled embeddings, and attains only $52.73$. A contrastive objective is therefore not by itself sufficient for cross-architecture transfer; the masked, mutual, per-token formulation is what converts it into a strong signal. We omit OFA-KD~\cite{hao2023ofa} from this comparison because our run used a loss-scaling exponent below the value adopted in the authors' principal experiments, and we defer its inclusion until it is repeated at the recommended setting.
+
+\begin{table}[t]
+\centering\footnotesize
+\caption{The teacher-free bridge against offline distillation (ResNet-18 to ViT-Small, Model B top-1 \%, per-token formulation). Offline methods require a pre-trained, frozen teacher, adding approximately $70$ teacher epochs before the student begins. Offline entries are seed $0$; ours is two seeds.}
+\label{tab:offline}
+\begin{tabular}{lccc}
+\toprule
+Method & Teacher & Stages & Model B\\
+\midrule
+DeiT, dist.\ token~\cite{touvron2021deit} & frozen CNN & $2$ & $51.06$\\
+Logit KD, hard label~\cite{hinton2015distilling} & frozen CNN & $2$ & $51.31$\\
+CRD, contrastive feature~\cite{tian2020contrastive} & frozen CNN & $2$ & $52.73$\\
+FitNets, hint\,+\,soft-KD~\cite{romero2015fitnets} & frozen CNN & $2$ & $61.00$\\
+\midrule
+Ours, per-token, maximum & none & $1$ & $\mathbf{61.98}$\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+
+{\small
+\bibliographystyle{ieee_fullname}
+\bibliography{egbib}
+}
+
+\end{document}
