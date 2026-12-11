@@ -1,19 +1,17 @@
-# The method: ResNet-18 ↔ ViT-Small mutual-learning bridge
+# ResNet-18 ↔ ViT-Small mutual learning with a masked token bridge
 
-## Reading order (about 30 minutes)
+## Code layout
 
-| # | File | What to look at |
-|---|---|---|
-| 1 | `train.py` → `mutual_step` (line 79) | **The whole method in one function**, in 5 numbered steps |
-| 2 | `bridge.py` | mask, predictor, per-token InfoNCE, DML KL, ramp |
-| 3 | `models.py` | the two encoders. The interesting parts are the two `forward_context` methods. |
-| 4 | `config.py` | headline values, plus one preset per row of the results table |
-| 5 | `train.py` → `train` (line 120) | the loop and model selection (`best_ind`) |
-| 6 | `tinyimagenet.py` | data, splits, MixUp/CutMix. Standard, so skim it. |
+| File | Contents |
+|---|---|
+| `train.py` | `mutual_step` (line 79) computes the full loss for one batch in 5 steps; `train` (line 120) is the training loop and model selection |
+| `bridge.py` | mask sampling, the predictor, per-token InfoNCE, the DML KL term and the ramp |
+| `models.py` | ResNet-18 and ViT-Small, each with a `forward_context` for the masked pass |
+| `config.py` | default hyperparameters and one preset per row of the results table |
+| `tinyimagenet.py` | data loading, splits and MixUp/CutMix |
+| `results.py` | prints the logged numbers (needs the run logs under `results/runs/`, not included) |
 
-`results.py` prints the logged numbers; it needs the run logs under `results/runs/`, which are not in this repo.
-
-## The objective, term by term
+## Objective
 
 $$\mathcal{L}_A = \mathrm{CE}(f_A(x),y) + r_A(t)\big[\alpha_A\,\mathrm{KL}(\mathrm{sg}[p_B]\,\|\,p_A) + \lambda_A\,\mathcal{L}_{A\to B}\big]$$
 $$\mathcal{L}_B = \mathrm{CE}(f_B(x),y) + r_B(t)\big[\alpha_B\,\mathrm{KL}(\mathrm{sg}[p_A]\,\|\,p_B) + \lambda_B\,\mathcal{L}_{B\to A}\big]$$
@@ -31,31 +29,33 @@ A is ResNet-18 and B is ViT-Small. The training loss is $\mathcal{L}_A + \mathca
 | $r(t)$ | `aux_ramp` |
 | per-side weights | step 5 of `mutual_step`; values in `config.py` |
 
-Headline: ResNet-18 uses α = λ = 0.5 with a 15-epoch ramp. The ViT uses α = λ = 1.0 with no ramp. Mask ratio is 0.5, τ = 0.1, and training runs 70 epochs.
+Default setting: ResNet-18 uses α = λ = 0.5 with a 15-epoch ramp, ViT-Small uses α = λ = 1.0 with no ramp. Mask ratio 0.5, τ = 0.1, 70 epochs.
 
-## One batch, with shapes
+## Shapes for one batch
 
 ```
 x                  (128, 3, 64, 64)    after MixUp/CutMix (half the batches)
-mask               (128, 64) bool      32 of the 64 positions hidden, the SAME mask for both nets
+mask               (128, 64) bool      32 of the 64 positions hidden, same mask for both nets
 z_A, z_B           (128, 64, 384)      full-image tokens (targets)
 logits_A, logits_B (128, 200)
 c_A, c_B           (128, 64, 384)      masked-image tokens, zero at hidden positions
-zhat_B = g_AB(c_A) (128, 64, 384)      A's guess of B's tokens (mask token at hidden spots)
+zhat_B = g_AB(c_A) (128, 64, 384)      A's prediction of B's tokens (mask token at hidden positions)
 InfoNCE            K = 128 x 32 = 4096 hidden tokens -> 4096 x 4096 cosine matrix,
-                   positives on the diagonal, everything else is a negative
+                   positives on the diagonal, all other entries negatives
 ```
 
-Parameters: ResNet-18 has 11.5 M, ViT-Small 21.8 M, and each predictor 3.6 M. The predictors are thrown away after training, so inference costs exactly a plain ResNet-18 or ViT-Small.
+Parameters: ResNet-18 11.5 M, ViT-Small 21.8 M, each predictor 3.6 M. The predictors are discarded after training, so inference cost is that of a plain ResNet-18 or ViT-Small.
 
-## Results (from the logs; run `python3 code/results.py`)
+## Results
+
+Run `python3 code/results.py` to reproduce the table from the logs.
 
 | Setting | ResNet-18 | ViT-Small | Seeds |
 |---|--:|--:|---|
 | ResNet-18 alone / ViT-Small alone | 63.01 ± 0.31 | 48.30 ± 0.11 | 0,1,2 |
-| DML (as published) | 63.53 | 57.56 | 0 |
-| **Ours, per-side (headline)** | **63.69** | **65.38** | 0 |
-| Ours, balanced, no ramp (ablation reference) | 62.66 | 61.24 | 0 |
+| DML | 63.53 | 57.56 | 0 |
+| **Ours, per-side weights** | **63.69** | **65.38** | 0 |
+| Ours, balanced weights, no ramp | 62.66 | 61.24 | 0 |
 | squared error instead of InfoNCE | 63.02 | 56.47 | 0 |
 | bridge only (α = 0) | 61.78 | 56.74 | 0 |
 | logits only (λ = 0) | 62.90 | 55.06 | 0 |
@@ -64,79 +64,48 @@ Parameters: ResNet-18 has 11.5 M, ViT-Small 21.8 M, and each predictor 3.6 M. Th
 
 Each number is test accuracy at that network's own best-validation epoch.
 
-## Why it is built this way (likely questions)
+## Design notes
 
-**Why predict the other network's tokens, instead of matching features directly?**
-- A CNN and a ViT trained from scratch share no coordinate system: feature 17 means nothing in common between them.
-- The predictor is a small learned translator, so neither network has to adopt the other's basis.
-- Masking makes it a prediction problem, not a copy. To fill in a hidden patch, a network must model what the image contains there.
-- Evidence: with nothing hidden, the ViT gets 58.73 vs 61.24.
+**Cross-prediction instead of direct feature matching.** A CNN and a ViT trained from scratch don't share a feature basis, so matching their features directly forces one into the other's coordinates. A small predictor translates between them instead. Masking turns this into a prediction task: to fill in a hidden patch, a network has to model what the image contains there. With nothing hidden, the ViT drops from 61.24 to 58.73.
 
-**Why InfoNCE and not squared error?**
-- With unit vectors, ‖p − t‖² = 2 − 2cos(p, t). Squared error is therefore only the *alignment* half of InfoNCE.
-- InfoNCE's denominator adds the other half: each prediction must also be *distinguishable* from the other 4,095 tokens.
-- Removing it costs the ViT 4.77 points (61.24 → 56.47).
-- Adding back a variance hinge doesn't recover it (56.57). That rules out per-dimension collapse as the explanation. It does **not** rule out dimensional collapse, which would need a covariance term.
+**InfoNCE rather than squared error.** For unit vectors, ‖p − t‖² = 2 − 2cos(p, t), so squared error only covers the alignment part of InfoNCE. The denominator also requires each prediction to be distinguishable from the other 4,095 tokens. Dropping it costs the ViT 4.77 points (61.24 → 56.47). Adding a variance hinge back does not recover it (56.57), which rules out per-dimension collapse but not dimensional collapse.
 
-**Why are other positions of the same image negatives?**
-A prediction that only knew "this is a dog" would match every patch of the dog image equally well. Making those patches negatives forces each prediction to be specific to its location.
+**Same-image negatives.** A prediction that only encodes "this is a dog" would match every patch of the dog image. Using the other patches of the same image as negatives makes each prediction specific to its position.
 
-**Why stop the gradient on the target?**
-- Without it, each network could move its own targets toward whatever the other predicts. Both would drift toward something easy to predict.
-- With it, each network learns only from its own prediction error. The objective also splits exactly in two: everything in $\mathcal{L}_A$ reaches only ResNet-18 and $g_{A\to B}$.
-- That split is why per-side weights are legitimate and not a hack. They are two separate objectives that happen to share a backward pass.
+**Stop-gradient on targets.** Without it, each network could move its own targets toward whatever the other predicts, and both would drift toward something easy to predict. With it, everything in $\mathcal{L}_A$ reaches only ResNet-18 and $g_{A\to B}$, so the objective splits into two independent parts that share a backward pass. This is what allows separate weights per side.
 
-**Why does the CNN's masked pass re-zero after every block, with BatchNorm in eval mode?**
-- Convolutions mix neighbours. Zeroing only the input lets visible positions pick up features computed next to hidden ones by layer 4. That is leakage, and it makes the task trivial.
-- If BatchNorm sees half-blank images in train mode, its running statistics are corrupted, and test accuracy drops by about 12 points. We hit this exact bug.
+**Masked pass in the CNN.** Convolutions mix neighbouring positions, so zeroing only the input lets hidden content leak into visible positions by layer 4. Hidden positions are zeroed again after every block. BatchNorm runs in eval mode during this pass, since half-blank images otherwise corrupt its running statistics (this cost about 12 points of test accuracy before it was fixed).
 
-**Why does the ViT drop tokens, and also zero pixels?**
-- Dropping hidden tokens (as in I-JEPA and MAE) means attention cannot reach them.
-- SPT builds each token from its own pixels plus shifted copies of its neighbours. Without zeroing, a visible token would carry pixels of a hidden neighbour.
-- `leakage_check` replaces every hidden pixel with noise and confirms that no visible token changes. Both nets score exactly 0 before training starts.
+**Masked pass in the ViT.** Hidden tokens are dropped, as in I-JEPA and MAE, so attention cannot reach them. Hidden pixels are also zeroed, because SPT builds each token from shifted copies of its neighbours' pixels. `leakage_check` replaces every hidden pixel with noise and verifies that no visible token changes; both networks pass with a difference of exactly 0.
 
-**Why the same mask for both networks?**
-- Both produce an 8×8 grid over the same 64×64 image, so position *i* is the same 8×8-pixel patch in both.
-- With one mask, a hidden position is hidden from both. Each network predicts the other's view of a region that neither has seen.
+**One mask for both networks.** Both produce an 8×8 grid over the same 64×64 image, so position *i* is the same patch in both. Each network predicts the other's representation of a region neither of them saw.
 
-**Why the ramp, and why only on the ResNet side?**
-- At step 0 both networks are random, so imitating the peer's logits and tokens means imitating noise.
-- Our reading: ResNet-18 is the stronger network (63.0 alone vs 48.3), so it has more to lose from imitating an untrained ViT. The weaker ViT benefits from the CNN's signal from the start.
-- Observed: with the ramp, balanced weights give the ViT 58.40; without it, 61.24.
-- Caveat: the with-ramp rows were trained on the pre-reset code (see below), so this comparison isn't yet within one code version.
+**Ramp on the ResNet side only.** At the start both networks are random, so imitating the peer means imitating noise. ResNet-18 is the stronger model (63.0 alone vs 48.3), so it has more to lose from following an untrained ViT, while the ViT benefits from the CNN's signal early. With the ramp, balanced weights give the ViT 58.40; without it, 61.24. The with-ramp runs were trained on an earlier version of the code, so this comparison should be rerun.
 
-**How is the reported number selected?**
-- Each network is reported at **its own** best-validation epoch, on a validation split carved out of train. The test set is never used to choose.
-- This matches every reference implementation and the solo baselines, and you deploy one network, not the pair.
+**Model selection.** Each network is reported at its own best-validation epoch, on a validation split held out from train. The test set is never used for selection.
 
-**Is the comparison fair?**
-Every method and baseline uses the same recipe:
-- 70 epochs;
-- AdamW at lr 5e-4, with a cosine schedule and 10 warmup epochs;
-- RandAugment, random erasing and label smoothing;
-- MixUp/CutMix with p = 0.5;
-- the same train/val/test split.
+**Training recipe.** All methods and baselines use the same setup: 70 epochs, AdamW at lr 5e-4 with cosine decay and 10 warmup epochs, RandAugment, random erasing, label smoothing, MixUp/CutMix with p = 0.5, and the same train/val/test split.
 
-## Known weaknesses (say them before they are asked)
+## Limitations
 
-These caveats apply to the table above.
-- **The headline is one seed, and the per-side setting was chosen after seeing the other runs.** Its lead over DML on the ViT (65.38 vs 57.56, 7.8 points) is far above seed noise (0.01–0.83), so the direction is safe; the exact value is not. The fix is seeds 1–2.
-- **The with-ramp rows (58.40, 61.96) are pre-reset code.** The fix is to rerun them on current code.
-- **Every ablation is one seed.**
-- **Same-family pair:** on ResNet-18 ↔ ResNet-10 the method is *below* DML. The gain shows up across architectures (CNN ↔ ViT), not within one family.
+- The main result is a single seed, and the per-side weights were chosen after the other runs. The gap over DML on the ViT (65.38 vs 57.56) is much larger than the seed-to-seed spread (0.01–0.83), but seeds 1–2 are still needed.
+- The with-ramp results (58.40, 61.96) come from an earlier version of the code and need to be rerun.
+- All ablations are single-seed.
+- For a same-family pair (ResNet-18 ↔ ResNet-10) the method is below DML. The gain appears across architectures, not within one.
 
-## What was left out (it is all in the full research script)
+## Not included
 
-- Every baseline: DML as published, KDCL, SwitOKD, ADM, MCL, CRD, Hinton KD, DeiT, FitNets, OFA, RSD, H-GKD.
-- The other encoders (Swin, MLP-Mixer, ResNet-10/34/50) and datasets (CIFAR-100, Food-101, FGVC, Flowers).
-- Experimental knobs never in a reported result: guided masking, the relational channel and scaffolding.
-- Checkpointing, resume, run naming, and the Kaggle/Drive plumbing.
+The full research code also covers:
+- baselines: DML, KDCL, SwitOKD, ADM, MCL, CRD, Hinton KD, DeiT, FitNets, OFA, RSD, H-GKD;
+- other encoders (Swin, MLP-Mixer, ResNet-10/34/50) and datasets (CIFAR-100, Food-101, FGVC, Flowers);
+- experimental options not used in any reported result (guided masking, a relational channel, scaffolding);
+- checkpointing, resuming and cloud-notebook tooling.
 
 ## Running
 
 ```bash
-python3 code/train.py --smoke                 # 2 tiny epochs on random data, CPU, ~15 s
-python3 code/train.py                         # the headline run (GPU; ~70 epochs)
+python3 code/train.py --smoke                 # 2 short epochs on random data, CPU, ~15 s
+python3 code/train.py                         # main run (GPU, 70 epochs)
 python3 code/train.py --preset mse_control    # any row of the table
 python3 code/results.py                       # logged numbers for every preset
 ```
