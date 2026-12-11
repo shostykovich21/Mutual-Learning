@@ -1,14 +1,5 @@
 # The method: ResNet-18 ↔ ViT-Small mutual-learning bridge
 
-This folder holds just the mutual-learning bridge between ResNet-18 and ViT-Small on Tiny-ImageNet. It is about 700 lines across 5 files, cut out of a 7,400-line research script (not included here) that also carries every baseline, Swin, MLP-Mixer, other datasets, and the Kaggle and Drive plumbing.
-
-**It is the same code, not a rewrite.** An equivalence check (kept with the research script, not in this repo) runs the original's own `train_mutual()` and this folder's `train()` side by side on the same data. It checks the headline and four ablations:
-- the initial weights are bit-identical;
-- the weights after training are bit-identical;
-- the accuracies are identical.
-
-The parameter names match too, so the real checkpoints load here unchanged. Changing even τ from 0.1 to 0.11 makes the check fail, so it is not passing vacuously.
-
 ## Reading order (about 30 minutes)
 
 | # | File | What to look at |
